@@ -1,0 +1,11 @@
+.env
+gcp-credentials.json
+__pycache__/
+*.pyc
+.venv/
+temp_audio/
+**/.terraform/*
+*.tfstate
+*.tfstate.*
+*.tfvars
+!*.tfvars.example
