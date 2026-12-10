@@ -1,19 +1,7 @@
-FROM python:3.11-slim
-
+FROM node:22-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
-
-# Discord音声処理（Opusエンコード・暗号化）に必要な最小パッケージをインストール
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    libopus0 \
-    libffi-dev \
-    && rm -rf /var/lib/apt/lists/*
-
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
-
-COPY bot.py .
-
-# コンテナ落ちても自動復旧しやすいようバッファリングを無効化
-ENV PYTHONUNBUFFERED=1
-
-CMD ["python", "bot.py"]
+COPY package.json ./
+RUN npm install --omit=dev
+COPY index.js persona.txt ./
+CMD ["node", "index.js"]
