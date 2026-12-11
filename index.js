@@ -16,6 +16,7 @@ import {
   AudioPlayerStatus,
   StreamType,
   NoSubscriberBehavior,
+  getVoiceConnection,
 } from '@discordjs/voice';
 import prism from 'prism-media';
 import { GoogleGenAI } from '@google/genai';
@@ -149,7 +150,19 @@ function attachReceiver(conn, player, guild) {
 client.once(Events.ClientReady, (c) => console.log(`Ready: ${c.user.tag}`));
 
 client.on(Events.MessageCreate, async (msg) => {
-  if (msg.author.bot || msg.content !== '!join') return;
+  if (msg.author.bot) return;
+  if (msg.content === "!leave") {
+    const activeConn = getVoiceConnection(msg.guild.id);
+    if (!activeConn) return msg.reply("現在ボイスチャンネルに参加していません。");
+    if (msg.member?.voice?.channelId !== activeConn.joinConfig.channelId) {
+      return msg.reply("同じ通話内のメンバーのみ切断できます。");
+    }
+    activeSpeakers.clear();
+    isProcessing = false;
+    activeConn.destroy();
+    return msg.reply("👋 ボイスチャンネルから退出しました。");
+  }
+  if (msg.content !== "!join") return;
   const ch = msg.member?.voice?.channel;
   if (!ch) return msg.reply('先にボイスチャンネルへ参加してください。');
 
@@ -170,6 +183,30 @@ client.on(Events.MessageCreate, async (msg) => {
   await msg.reply(`🎙 **${ch.name}** に参加しました！`);
   await speakText(player, `${msg.member.displayName}さん、こんにちは！`);
 });
+
+
+client.on(Events.VoiceStateUpdate, (oldState) => {
+  const guild = oldState.guild;
+  const activeConn = getVoiceConnection(guild.id);
+  if (!activeConn) return;
+  const botCh = guild.channels.cache.get(activeConn.joinConfig.channelId);
+  if (botCh && botCh.members.filter((m) => !m.user.bot).size === 0) {
+    activeSpeakers.clear();
+    isProcessing = false;
+    activeConn.destroy();
+  }
+});
+
+const handleShutdown = async () => {
+  for (const [, g] of client.guilds.cache) {
+    const conn = getVoiceConnection(g.id);
+    if (conn) conn.destroy();
+  }
+  await client.destroy();
+  process.exit(0);
+};
+process.on("SIGINT", handleShutdown);
+process.on("SIGTERM", handleShutdown);
 
 client.login(process.env.DISCORD_BOT_TOKEN);
 
