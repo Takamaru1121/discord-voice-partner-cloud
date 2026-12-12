@@ -3,6 +3,12 @@
 Discordボイスチャンネル上でメンバーごとの会話記憶を保持しながら音声対話を行う、クラウドネイティブ構成のAI Bot基盤です。
 推論処理を Google Gemini API へ集約し、Google Cloud Always Free枠（Compute Engine `e2-micro`）での24時間稼働とコストゼロ運用を目指して設計しました。
 
+## 💡 技術ハイライト（3行まとめ）
+
+- **GCP無料枠での24時間本番稼働**：Google Cloud（`e2-micro` / Always Free枠）＋ Docker 上でDiscord通話Botを24時間常時稼働させ、予算アラート監視と自動再起動によりコストゼロ運用を実現。
+- **E2EE音声プロトコル（DAVE）対応**：Discordの最新エンドツーエンド暗号化（DAVEプロトコル）に対応するため音声ゲートウェイ層を Node.js 22（`@discordjs/voice`）で構築し、安定通話を実現。
+- **マルチテナント記憶管理＆Terraform IaC**：DiscordのユーザーID単位で Firestore に記憶を分離管理し、クラウドインフラと最小権限IAMを Terraform でコード化。
+
 ## システムアーキテクチャ
 
 ```mermaid
