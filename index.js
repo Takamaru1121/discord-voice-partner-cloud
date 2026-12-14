@@ -1,13 +1,18 @@
-﻿import fs from 'fs';
-import 'dotenv/config';
+﻿import 'dotenv/config';
+import fs from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
 import { spawn } from 'child_process';
 import { createRequire } from 'module';
+
 const require = createRequire(import.meta.url);
 const ffmpegPath = require('ffmpeg-static');
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 import { Client, Events, GatewayIntentBits } from 'discord.js';
 import {
   joinVoiceChannel,
+  getVoiceConnection,
   createAudioPlayer,
   createAudioResource,
   EndBehaviorType,
@@ -16,7 +21,6 @@ import {
   AudioPlayerStatus,
   StreamType,
   NoSubscriberBehavior,
-  getVoiceConnection,
 } from '@discordjs/voice';
 import prism from 'prism-media';
 import { GoogleGenAI } from '@google/genai';
@@ -37,39 +41,70 @@ const client = new Client({
 
 let isProcessing = false;
 const activeSpeakers = new Set();
+const memoryCache = new Map();
+const MODELS = ['gemini-3.5-flash-lite', 'gemini-3.6-flash'];
 
-function pcmToWav(pcm) {
-  const header = Buffer.alloc(44);
-  header.write('RIFF', 0);
-  header.writeUInt32LE(36 + pcm.length, 4);
-  header.write('WAVE', 8);
-  header.write('fmt ', 12);
-  header.writeUInt32LE(16, 16);
-  header.writeUInt16LE(1, 20);
-  header.writeUInt16LE(2, 22);
-  header.writeUInt32LE(48000, 24);
-  header.writeUInt32LE(192000, 28);
-  header.writeUInt16LE(4, 32);
-  header.writeUInt16LE(16, 34);
-  header.write('data', 36);
-  header.writeUInt32LE(pcm.length, 40);
-  return Buffer.concat([header, pcm]);
+function loadPersona() {
+  const p = path.join(__dirname, 'persona.txt');
+  if (!fs.existsSync(p)) return '';
+  return fs.readFileSync(p, 'utf8').replace(/^\uFEFF/, '').trim();
+}
+
+function convertPcmToCleanWav(pcm48kStereo) {
+  return new Promise((resolve, reject) => {
+    const ff = spawn(
+      ffmpegPath,
+      ['-f', 's16le', '-ar', '48000', '-ac', '2', '-i', 'pipe:0', '-ar', '16000', '-ac', '1', '-f', 'wav', 'pipe:1'],
+      { stdio: ['pipe', 'pipe', 'ignore'] }
+    );
+    const out = [];
+    ff.stdout.on('data', (d) => out.push(d));
+    ff.stdout.on('end', () => resolve(Buffer.concat(out)));
+    ff.on('error', reject);
+    ff.stdin.end(pcm48kStereo);
+  });
+}
+
+async function getCachedHistory(uid) {
+  if (memoryCache.has(uid)) return memoryCache.get(uid);
+  const snap = await db.collection('discord_users').doc(String(uid)).get();
+  const hist = snap.exists ? snap.data().history || [] : [];
+  memoryCache.set(uid, hist);
+  return hist;
+}
+
+async function generateWithFallback(contents, config) {
+  let lastErr;
+  for (const model of MODELS) {
+    try {
+      return await ai.models.generateContent({ model, contents, config });
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr;
 }
 
 async function speakText(player, text) {
   try {
     const urls = googleTTS.getAllAudioUrls(text, { lang: 'ja', slow: false });
-    const bufs = [];
-    for (const u of urls) {
-      const r = await fetch(u.url);
-      bufs.push(Buffer.from(await r.arrayBuffer()));
-    }
+    const bufs = await Promise.all(
+      urls.map(async (u) => Buffer.from(await (await fetch(u.url)).arrayBuffer()))
+    );
     const mp3 = Buffer.concat(bufs);
-    console.log(`[TTS] 音声データ取得完了 (${mp3.length} bytes)`);
 
-    const ff = spawn(ffmpegPath, ['-i', 'pipe:0', '-filter:a', 'atempo=2.0', '-f', 's16le', '-ar', '48000', '-ac', '2', 'pipe:1'], {
-      stdio: ['pipe', 'pipe', 'ignore'],
-    });
+    const ff = spawn(
+      ffmpegPath,
+      [
+        '-i', 'pipe:0',
+        '-filter:a', 'atempo=1.6',
+        '-f', 's16le',
+        '-ar', '48000',
+        '-ac', '2',
+        'pipe:1',
+      ],
+      { stdio: ['pipe', 'pipe', 'ignore'] }
+    );
     ff.stdin.end(mp3);
 
     const res = createAudioResource(ff.stdout, { inputType: StreamType.Raw });
@@ -81,8 +116,7 @@ async function speakText(player, text) {
         clearTimeout(t);
         ok();
       });
-      player.once('error', (e) => {
-        console.error('[PlayErr]', e.message);
+      player.once('error', () => {
         clearTimeout(t);
         ok();
       });
@@ -93,6 +127,8 @@ async function speakText(player, text) {
 }
 
 function attachReceiver(conn, player, guild) {
+  conn.receiver.speaking.removeAllListeners('start');
+
   conn.receiver.speaking.on('start', (uid) => {
     if (activeSpeakers.has(uid) || isProcessing) return;
     const member = guild.members.cache.get(uid);
@@ -100,10 +136,9 @@ function attachReceiver(conn, player, guild) {
 
     activeSpeakers.add(uid);
     const uname = member.displayName;
-    console.log(`[Listening] ${uname}`);
 
     const opus = conn.receiver.subscribe(uid, {
-      end: { behavior: EndBehaviorType.AfterSilence, duration: 1200 },
+      end: { behavior: EndBehaviorType.AfterSilence, duration: 800 },
     });
     const dec = new prism.opus.Decoder({ rate: 48000, channels: 2, frameSize: 960 });
     const chunks = [];
@@ -112,104 +147,117 @@ function attachReceiver(conn, player, guild) {
     dec.on('error', () => {});
 
     opus.once('end', async () => {
+      opus.unpipe(dec);
+      dec.destroy();
       activeSpeakers.delete(uid);
+
       const pcm = Buffer.concat(chunks);
-      if (pcm.length < 150000 || isProcessing) return;
+      chunks.length = 0;
+      if (pcm.length < 110000 || isProcessing) return;
+
+      let peak = 0;
+      for (let i = 0; i < pcm.length; i += 2) {
+        const v = Math.abs(pcm.readInt16LE(i));
+        if (v > peak) peak = v;
+      }
+      if (peak < 500) return;
 
       isProcessing = true;
+      const t0 = Date.now();
       try {
-        const docRef = db.collection('discord_users').doc(String(uid));
-        const snap = await docRef.get();
-        const hist = snap.exists ? snap.data().history || [] : [];
-        const histStr = hist.map((h) => `${uname}: ${h.user}\nAI: ${h.ai}`).join('\n');
+        const cleanWav = await convertPcmToCleanWav(pcm);
 
-        const persona = fs.existsSync('./persona.txt') ? fs.readFileSync('./persona.txt', 'utf8').trim() : '';
-        const prompt = `${persona}\n現在の話者は「${uname}」さんです。音声を聞き取り、2文以内の自然な話し言葉で簡潔に返答してください。無音や雑音のみならNO_SPEECHとだけ出力してください。\n過去の会話履歴:\n${histStr}`;
-        const out = await ai.models.generateContent({
-          model: 'gemini-3.5-flash-lite',
-          contents: [{ inlineData: { data: pcmToWav(pcm).toString('base64'), mimeType: 'audio/wav' } }, prompt],
+        // 【Stage 1】名前・性格を渡さない純粋な音声認識（STT専用）
+        const sttRes = await generateWithFallback(
+          [
+            { inlineData: { data: cleanWav.toString('base64'), mimeType: 'audio/wav' } },
+            'この音声に含まれている日本語の発話だけを正確に文字起こししてください。環境音・呼吸音・無音のみで言葉が聞き取れない場合は「NONE」とだけ出力してください。',
+          ],
+          {
+            maxOutputTokens: 100,
+            temperature: 0.1,
+            thinkingConfig: { thinkingLevel: 'LOW' },
+          }
+        );
+
+        const heard = (sttRes.text || '').trim();
+        if (!heard || heard === 'NONE' || heard.includes('NONE')) return;
+
+        // 【Stage 2】話者識別＆Firestore記憶＆外部ペルソナによる返答生成
+        const hist = await getCachedHistory(uid);
+        const histStr = hist.slice(-4).map((h) => `${uname}: ${h.user}\nAI: ${h.ai}`).join('\n');
+        const persona = loadPersona();
+
+        const chatPrompt = `【現在の話者】${uname}
+【${uname}との直近の会話履歴】
+${histStr}
+
+【${uname}の今回の発言】
+${heard}
+
+上記の「${uname}の今回の発言」に対して、直前の返答と同じフレーズを繰り返さず、話題に噛み合う2文以内の自然な返答をしてください。`;
+
+        const chatRes = await generateWithFallback([chatPrompt], {
+          systemInstruction: persona,
+          maxOutputTokens: 150,
+          temperature: 0.8,
+          thinkingConfig: { thinkingLevel: 'LOW' },
         });
 
-        const reply = (out.text || '').trim();
-        if (!reply || reply.includes('NO_SPEECH')) return;
+        const reply = (chatRes.text || '').trim();
+        if (!reply) return;
 
-        console.log(`[Reply -> ${uname}]: ${reply}`);
-        hist.push({ user: '(音声)', ai: reply });
-        docRef.set({ name: uname, history: hist.slice(-10) }, { merge: true }).catch(() => {});
+        console.log(`[${((Date.now() - t0) / 1000).toFixed(2)}s] ${uname}「${heard}」 -> ${reply}`);
+        hist.push({ user: heard, ai: reply });
+        memoryCache.set(uid, hist.slice(-10));
+        db.collection('discord_users').doc(String(uid)).set({ name: uname, history: hist.slice(-10) }, { merge: true }).catch(() => {});
+
         await speakText(player, reply);
       } catch (err) {
         console.error('[Turn Error]', err.message);
       } finally {
         isProcessing = false;
-        console.log('[Ready] 次の発話を待機中...');
       }
     });
   });
 }
 
-client.once(Events.ClientReady, (c) => console.log(`Ready: ${c.user.tag}`));
+client.once(Events.ClientReady, (c) => {
+  console.log(`Ready: ${c.user.tag} | Persona: ${loadPersona().slice(0, 35)}...`);
+});
 
 client.on(Events.MessageCreate, async (msg) => {
-  if (msg.author.bot) return;
-  if (msg.content === "!leave") {
-    const activeConn = getVoiceConnection(msg.guild.id);
-    if (!activeConn) return msg.reply("現在ボイスチャンネルに参加していません。");
-    if (msg.member?.voice?.channelId !== activeConn.joinConfig.channelId) {
-      return msg.reply("同じ通話内のメンバーのみ切断できます。");
-    }
-    activeSpeakers.clear();
-    isProcessing = false;
-    activeConn.destroy();
-    return msg.reply("👋 ボイスチャンネルから退出しました。");
-  }
-  if (msg.content !== "!join") return;
+  if (msg.author.bot || msg.content !== '!join') return;
   const ch = msg.member?.voice?.channel;
   if (!ch) return msg.reply('先にボイスチャンネルへ参加してください。');
 
-  const conn = joinVoiceChannel({
-    channelId: ch.id,
-    guildId: ch.guild.id,
-    adapterCreator: ch.guild.voiceAdapterCreator,
-    selfDeaf: false,
-    selfMute: false,
-    daveEncryption: true,
-  });
+  try {
+    const oldConn = getVoiceConnection(ch.guild.id);
+    if (oldConn) oldConn.destroy();
 
-  const player = createAudioPlayer({ behaviors: { noSubscriber: NoSubscriberBehavior.Play } });
-  conn.subscribe(player);
+    const conn = joinVoiceChannel({
+      channelId: ch.id,
+      guildId: ch.guild.id,
+      adapterCreator: ch.guild.voiceAdapterCreator,
+      selfDeaf: false,
+      selfMute: false,
+      daveEncryption: true,
+    });
 
-  await entersState(conn, VoiceConnectionStatus.Ready, 20000);
-  attachReceiver(conn, player, ch.guild);
-  await msg.reply(`🎙 **${ch.name}** に参加しました！`);
-  await speakText(player, `${msg.member.displayName}さん、こんにちは！`);
-});
+    conn.on('error', (err) => console.error('[Voice Error]', err.message));
 
+    const player = createAudioPlayer({ behaviors: { noSubscriber: NoSubscriberBehavior.Play } });
+    conn.subscribe(player);
 
-client.on(Events.VoiceStateUpdate, (oldState) => {
-  const guild = oldState.guild;
-  const activeConn = getVoiceConnection(guild.id);
-  if (!activeConn) return;
-  const botCh = guild.channels.cache.get(activeConn.joinConfig.channelId);
-  if (botCh && botCh.members.filter((m) => !m.user.bot).size === 0) {
-    activeSpeakers.clear();
-    isProcessing = false;
-    activeConn.destroy();
+    await entersState(conn, VoiceConnectionStatus.Ready, 45000);
+    attachReceiver(conn, player, ch.guild);
+    await msg.reply(`🎙 **${ch.name}** に接続しました！`);
+    await speakText(player, `おや、${msg.member.displayName}。準備はできているわよ、さっさと話しなさい。`);
+  } catch (err) {
+    console.error('[Join Retryable Error]', err.message);
+    await msg.reply(`⚠️ 接続がタイムアウトしました（もう一度 \`!join\` を送ってください）: ${err.message}`);
   }
 });
-
-const handleShutdown = async () => {
-  for (const [, g] of client.guilds.cache) {
-    const conn = getVoiceConnection(g.id);
-    if (conn) conn.destroy();
-  }
-  await client.destroy();
-  process.exit(0);
-};
-process.on("SIGINT", handleShutdown);
-process.on("SIGTERM", handleShutdown);
 
 client.login(process.env.DISCORD_BOT_TOKEN);
-
-
-
 
