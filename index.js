@@ -125,10 +125,10 @@ function attachReceiver(conn, player, guild) {
   conn.receiver.speaking.on('start', (uid) => {
     if (activeSpeakers.has(uid) || isProcessing) return;
     const member = guild.members.cache.get(uid);
-    if (!member || member.user.bot) return;
+    if (member?.user?.bot) return;
 
     activeSpeakers.add(uid);
-    const uname = member.displayName;
+    const uname = member?.displayName || "ユーザー";
 
     const opus = conn.receiver.subscribe(uid, {
       end: { behavior: EndBehaviorType.AfterSilence, duration: 800 },
@@ -218,7 +218,7 @@ client.on(Events.MessageCreate, async (msg) => {
 
   if (cmd === '!leave') {
     const conn = getVoiceConnection(msg.guild.id);
-    if (conn) conn.destroy();
+    if (conn) conn.removeAllListeners(); conn.destroy();
     if (msg.guild.members.me?.voice?.channel) {
       await msg.guild.members.me.voice.disconnect();
       await msg.reply('👋 ボイスチャンネルから退出したわ。また用ができたら呼びなさい。');
@@ -268,9 +268,9 @@ client.on(Events.VoiceStateUpdate, (oldState, newState) => {
   if (!targetCh) return;
   if (conn.joinConfig.channelId !== targetCh.id) return;
 
-  const humans = targetCh.members.filter((m) => !m.user.bot);
+  const humans = targetCh.members.filter((m) => !m.user.bot && m.id !== oldState.id);
   if (humans.size === 0) {
-    conn.destroy();
+    conn.removeAllListeners(); conn.destroy();
     console.log(`[AutoLeave] ${targetCh.name} が無人になったため退出しました`);
   }
 });
@@ -279,7 +279,7 @@ async function gracefulShutdown(signal) {
   console.log(`[Shutdown] ${signal} を受信しました。接続をクリーンアップします...`);
   for (const guild of client.guilds.cache.values()) {
     const conn = getVoiceConnection(guild.id);
-    if (conn) conn.destroy();
+    if (conn) conn.removeAllListeners(); conn.destroy();
   }
   await client.destroy();
   process.exit(0);
