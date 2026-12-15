@@ -263,12 +263,15 @@ client.on(Events.VoiceStateUpdate, (oldState, newState) => {
   const guild = oldState.guild || newState.guild;
   const conn = getVoiceConnection(guild.id);
   if (!conn) return;
-  const botCh = guild.members.me?.voice?.channel;
-  if (!botCh) return;
-  const humans = botCh.members.filter((m) => !m.user.bot);
+
+  const targetCh = oldState.channel || guild.members.me?.voice?.channel;
+  if (!targetCh) return;
+  if (conn.joinConfig.channelId !== targetCh.id) return;
+
+  const humans = targetCh.members.filter((m) => !m.user.bot);
   if (humans.size === 0) {
     conn.destroy();
-    console.log(`[AutoLeave] ${botCh.name} が無人になったため退出しました`);
+    console.log(`[AutoLeave] ${targetCh.name} が無人になったため退出しました`);
   }
 });
 
