@@ -259,4 +259,30 @@ client.on(Events.MessageCreate, async (msg) => {
   }
 });
 
+client.on(Events.VoiceStateUpdate, (oldState, newState) => {
+  const guild = oldState.guild || newState.guild;
+  const conn = getVoiceConnection(guild.id);
+  if (!conn) return;
+  const botCh = guild.members.me?.voice?.channel;
+  if (!botCh) return;
+  const humans = botCh.members.filter((m) => !m.user.bot);
+  if (humans.size === 0) {
+    conn.destroy();
+    console.log(`[AutoLeave] ${botCh.name} が無人になったため退出しました`);
+  }
+});
+
+async function gracefulShutdown(signal) {
+  console.log(`[Shutdown] ${signal} を受信しました。接続をクリーンアップします...`);
+  for (const guild of client.guilds.cache.values()) {
+    const conn = getVoiceConnection(guild.id);
+    if (conn) conn.destroy();
+  }
+  await client.destroy();
+  process.exit(0);
+}
+
+process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+
 client.login(process.env.DISCORD_BOT_TOKEN);
