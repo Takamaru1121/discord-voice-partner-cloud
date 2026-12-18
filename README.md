@@ -75,3 +75,9 @@ docker compose up -d --build
 - **Terraform によるインフラ構築の完全コード化**：VM・Firestore・最小権限IAM（`roles/datastore.user`）を HCL で定義し、環境差異（設定ドリフト）のない再構築を検証済み。
 - **コンテナ標準化と依存固定**：Node.js 22 ベースイメージと `package-lock.json` / `docker-compose.yml` による環境分離・自動再起動（`restart: unless-stopped`）を実装。
 - **機密情報の分離管理**：APIキー（`.env`）およびサービスアカウント鍵を `.gitignore` で除外し、テンプレート（`.env.example`）による安全な環境構築手順を整備。
+
+---
+
+## 🔒 セキュリティ強化・コンテナ堅牢化（Hardening）
+
+自作の汎用エージェント・ハーネス（[asymmetric-agent-harness](https://github.com)）による自動セキュリティ監査（`agent -t review`）を実施し、本番運用を見据えたコンテナの最小権限化（非特権ユーザー実行・キャッシュ削除）を適用しました。
